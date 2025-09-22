@@ -1,0 +1,419 @@
+import network
+import socket
+import json
+import time
+import _thread
+from machine import I2C, Pin, SPI
+import gc
+import ubinascii
+import hashlib
+import sdcard   # SD 카드 인터페이스를 위한 라이브러리
+import uos      # 파일 시스템 관리 (mount, read, write 등)
+import mpu6050  # MPU6050 라이브러리
+
+# SD 카드 설정
+SD_CS_PIN = 5  # SD 카드 CS 핀
+
+class MPU6050Wrapper:
+    """MPU6050 라이브러리를 래핑하는 클래스"""
+    def __init__(self, i2c):
+        self.mpu = mpu6050.MPU6050(i2c)
+        time.sleep(0.1)
+    
+    def get_accel_data(self):
+        """가속도계 데이터 읽기"""
+        try:
+            accel = self.mpu.get_accel()
+            return {
+                'x': round(accel[0], 3), 
+                'y': round(accel[1], 3), 
+                'z': round(accel[2], 3)
+            }
+        except:
+            # 라이브러리 메서드가 다를 경우 대체 시도
+            try:
+                x, y, z = self.mpu.read_accel()
+                return {'x': round(x, 3), 'y': round(y, 3), 'z': round(z, 3)}
+            except:
+                return {'x': 0.0, 'y': 0.0, 'z': 0.0}
+    
+    def get_gyro_data(self):
+        """자이로스코프 데이터 읽기"""
+        try:
+            gyro = self.mpu.get_gyro()
+            return {
+                'x': round(gyro[0], 3), 
+                'y': round(gyro[1], 3), 
+                'z': round(gyro[2], 3)
+            }
+        except:
+            # 라이브러리 메서드가 다를 경우 대체 시도
+            try:
+                x, y, z = self.mpu.read_gyro()
+                return {'x': round(x, 3), 'y': round(y, 3), 'z': round(z, 3)}
+            except:
+                return {'x': 0.0, 'y': 0.0, 'z': 0.0}
+    
+    def get_all_data(self):
+        """모든 센서 데이터 읽기"""
+        return {
+            'accel': self.get_accel_data(),
+            'gyro': self.get_gyro_data(),
+            'timestamp': time.ticks_ms()
+        }
+
+class WebServer:
+    def __init__(self, mpu, port=80):
+        self.mpu = mpu
+        self.port = port
+        self.clients = []
+        self.running = True
+        self.sd_mounted = False
+        
+    def init_sd_card(self):
+        """SD 카드 초기화 및 마운트"""
+        try:
+            # SPI 및 SD 카드 초기화
+            spi = SPI(1, baudrate=1000000, sck=Pin(10), mosi=Pin(11), miso=Pin(12))
+            sd = sdcard.SDCard(spi, Pin(SD_CS_PIN))
+            
+            # 파일 시스템 마운트
+            vfs = uos.VfsFat(sd)
+            uos.mount(vfs, "/sd")
+            
+            self.sd_mounted = True
+            print("SD 카드 마운트 성공")
+            return True
+        except Exception as e:
+            print(f"SD 카드 마운트 실패: {e}")
+            self.sd_mounted = False
+            return False
+        
+    def connect_wifi(self, ssid, password):
+        """WiFi 연결"""
+        wlan = network.WLAN(network.STA_IF)
+        wlan.active(True)
+        wlan.connect(ssid, password)
+        
+        print("WiFi 연결 중...")
+        while not wlan.isconnected():
+            time.sleep(1)
+            print(".", end="")
+        
+        print(f"\nWiFi 연결됨! IP: {wlan.ifconfig()[0]}")
+        return wlan.ifconfig()[0]
+    
+    def read_html_file(self):
+        """SD 카드에서 HTML 파일 읽기"""
+        if not self.sd_mounted:
+            return self.get_fallback_html()
+            
+        try:
+            with open('/sd/index.html', 'r') as f:
+                content = f.read()
+                print("HTML 파일 읽기 성공")
+                return content
+        except Exception as e:
+            print(f"HTML 파일 읽기 오류: {e}")
+            return self.get_fallback_html()
+    
+    def get_fallback_html(self):
+        """폴백 HTML"""
+        return """<!DOCTYPE html>
+<html>
+<head>
+    <title>MPU6050 실시간 센서 데이터</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; background-color: #f0f0f0; }
+        .container { max-width: 800px; margin: 0 auto; background: white; padding: 20px; border-radius: 10px; }
+        h1 { text-align: center; color: #333; }
+        .sensor-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+        .sensor-box { background: #f8f9fa; padding: 15px; border-radius: 8px; border: 2px solid #e9ecef; }
+        .sensor-title { font-weight: bold; font-size: 18px; margin-bottom: 10px; color: #495057; }
+        .data-row { display: flex; justify-content: space-between; margin: 5px 0; padding: 5px; background: white; border-radius: 4px; }
+        .axis { font-weight: bold; color: #007bff; }
+        .value { font-family: monospace; color: #28a745; }
+        .status { text-align: center; padding: 10px; border-radius: 5px; margin-bottom: 20px; }
+        .connected { background-color: #d4edda; color: #155724; border: 1px solid #c3e6cb; }
+        .disconnected { background-color: #f8d7da; color: #721c24; border: 1px solid #f5c6cb; }
+        @media (max-width: 768px) { .sensor-grid { grid-template-columns: 1fr; } }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>MPU6050 실시간 센서 모니터</h1>
+        <div id="status" class="status disconnected">연결 대기 중...</div>
+        <div class="sensor-grid">
+            <div class="sensor-box">
+                <div class="sensor-title">가속도계 (g)</div>
+                <div class="data-row"><span class="axis">X축:</span><span class="value" id="accel-x">0.000</span></div>
+                <div class="data-row"><span class="axis">Y축:</span><span class="value" id="accel-y">0.000</span></div>
+                <div class="data-row"><span class="axis">Z축:</span><span class="value" id="accel-z">0.000</span></div>
+            </div>
+            <div class="sensor-box">
+                <div class="sensor-title">자이로스코프 (도/초)</div>
+                <div class="data-row"><span class="axis">X축:</span><span class="value" id="gyro-x">0.000</span></div>
+                <div class="data-row"><span class="axis">Y축:</span><span class="value" id="gyro-y">0.000</span></div>
+                <div class="data-row"><span class="axis">Z축:</span><span class="value" id="gyro-z">0.000</span></div>
+            </div>
+        </div>
+    </div>
+    <script>
+        let ws = null;
+        function connectWebSocket() {
+            const wsUrl = 'ws://' + window.location.host + '/ws';
+            ws = new WebSocket(wsUrl);
+            
+            ws.onopen = function() {
+                document.getElementById('status').textContent = '연결됨 - 실시간 데이터 수신 중';
+                document.getElementById('status').className = 'status connected';
+            };
+            
+            ws.onmessage = function(event) {
+                try {
+                    const data = JSON.parse(event.data);
+                    document.getElementById('accel-x').textContent = data.accel.x.toFixed(3);
+                    document.getElementById('accel-y').textContent = data.accel.y.toFixed(3);
+                    document.getElementById('accel-z').textContent = data.accel.z.toFixed(3);
+                    document.getElementById('gyro-x').textContent = data.gyro.x.toFixed(3);
+                    document.getElementById('gyro-y').textContent = data.gyro.y.toFixed(3);
+                    document.getElementById('gyro-z').textContent = data.gyro.z.toFixed(3);
+                } catch (e) {
+                    console.error('데이터 파싱 오류:', e);
+                }
+            };
+            
+            ws.onclose = function() {
+                document.getElementById('status').textContent = '연결 끊김 - 재연결 시도 중...';
+                document.getElementById('status').className = 'status disconnected';
+                setTimeout(connectWebSocket, 3000);
+            };
+        }
+        window.addEventListener('load', connectWebSocket);
+    </script>
+</body>
+</html>"""
+    
+    def handle_client(self, client_socket, addr):
+        """클라이언트 요청 처리"""
+        try:
+            request = client_socket.recv(1024).decode()
+            if not request:
+                return
+                
+            lines = request.split('\r\n')
+            request_line = lines[0]
+            method, path, _ = request_line.split(' ')
+            
+            if path == '/':
+                # 메인 페이지 - SD 카드에서 HTML 파일 읽기
+                html_content = self.read_html_file()
+                response = "HTTP/1.1 200 OK\r\n"
+                response += "Content-Type: text/html; charset=utf-8\r\n"
+                response += "Connection: close\r\n\r\n"
+                response += html_content
+                client_socket.send(response.encode())
+                
+            elif path == '/ws':
+                # WebSocket 업그레이드 처리
+                self.handle_websocket_upgrade(client_socket, request)
+                return
+                
+            elif path == '/data':
+                # REST API 엔드포인트
+                data = self.mpu.get_all_data()
+                response = "HTTP/1.1 200 OK\r\n"
+                response += "Content-Type: application/json\r\n"
+                response += "Access-Control-Allow-Origin: *\r\n"
+                response += "Connection: close\r\n\r\n"
+                response += json.dumps(data)
+                client_socket.send(response.encode())
+                
+            else:
+                # 404 에러
+                response = "HTTP/1.1 404 Not Found\r\n"
+                response += "Connection: close\r\n\r\n"
+                response += "404 Not Found"
+                client_socket.send(response.encode())
+                
+        except Exception as e:
+            print(f"클라이언트 처리 오류: {e}")
+        finally:
+            try:
+                client_socket.close()
+            except:
+                pass
+    
+    def handle_websocket_upgrade(self, client_socket, request):
+        """WebSocket 연결 업그레이드"""
+        try:
+            # WebSocket 키 추출
+            lines = request.split('\r\n')
+            websocket_key = None
+            for line in lines:
+                if line.startswith('Sec-WebSocket-Key:'):
+                    websocket_key = line.split(': ')[1]
+                    break
+            
+            if not websocket_key:
+                client_socket.close()
+                return
+            
+            # WebSocket 응답 전송
+            key = websocket_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+            key_hash = hashlib.sha1(key.encode()).digest()
+            accept_key = ubinascii.b2a_base64(key_hash).strip().decode()
+            
+            response = "HTTP/1.1 101 Switching Protocols\r\n"
+            response += "Upgrade: websocket\r\n"
+            response += "Connection: Upgrade\r\n"
+            response += "Sec-WebSocket-Accept: " + accept_key + "\r\n\r\n"
+            client_socket.send(response.encode())
+            
+            # 클라이언트 목록에 추가
+            self.clients.append(client_socket)
+            print(f"WebSocket 클라이언트 연결됨. 총 {len(self.clients)}개")
+            
+            # 클라이언트가 연결을 끊을 때까지 대기
+            while True:
+                try:
+                    data = client_socket.recv(1024)
+                    if not data:
+                        break
+                except:
+                    break
+                    
+        except Exception as e:
+            print(f"WebSocket 오류: {e}")
+        finally:
+            if client_socket in self.clients:
+                self.clients.remove(client_socket)
+            try:
+                client_socket.close()
+            except:
+                pass
+            print(f"WebSocket 클라이언트 연결 해제됨. 총 {len(self.clients)}개")
+    
+    def broadcast_data(self):
+        """모든 클라이언트에게 데이터 브로드캐스트"""
+        while self.running:
+            try:
+                if self.clients:
+                    data = self.mpu.get_all_data()
+                    message = json.dumps(data)
+                    
+                    # WebSocket 프레임 생성
+                    frame = bytearray()
+                    frame.append(0x81)  # FIN=1, opcode=1 (텍스트)
+                    
+                    payload = message.encode('utf-8')
+                    payload_len = len(payload)
+                    
+                    if payload_len < 126:
+                        frame.append(payload_len)
+                    else:
+                        frame.append(126)
+                        frame.extend(payload_len.to_bytes(2, 'big'))
+                    
+                    frame.extend(payload)
+                    
+                    # 연결이 끊긴 클라이언트 제거
+                    clients_to_remove = []
+                    for client in self.clients:
+                        try:
+                            client.send(frame)
+                        except:
+                            clients_to_remove.append(client)
+                    
+                    for client in clients_to_remove:
+                        self.clients.remove(client)
+                        try:
+                            client.close()
+                        except:
+                            pass
+                
+                time.sleep(0.1)  # 100ms 간격으로 업데이트
+                gc.collect()  # 메모리 정리
+                
+            except Exception as e:
+                print(f"브로드캐스트 오류: {e}")
+                time.sleep(1)
+    
+    def start(self):
+        """서버 시작"""
+        # 브로드캐스트 스레드 시작
+        _thread.start_new_thread(self.broadcast_data, ())
+        
+        # 소켓 서버 시작
+        server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server_socket.bind(('0.0.0.0', self.port))
+        server_socket.listen(5)
+        
+        print(f"웹 서버가 포트 {self.port}에서 시작되었습니다.")
+        
+        while self.running:
+            try:
+                client_socket, addr = server_socket.accept()
+                print(f"클라이언트 연결: {addr}")
+                _thread.start_new_thread(self.handle_client, (client_socket, addr))
+            except Exception as e:
+                print(f"서버 오류: {e}")
+                time.sleep(1)
+
+def main():
+    # WiFi 설정 (여기에 실제 SSID와 비밀번호를 입력하세요)
+    WIFI_SSID = "YOUR_WIFI_SSID"
+    WIFI_PASSWORD = "YOUR_WIFI_PASSWORD"
+    
+    try:
+        # I2C 초기화 (SDA=4, SCL=5)
+        print("I2C 초기화 중...")
+        i2c = I2C(0, sda=Pin(4), scl=Pin(5), freq=400000)
+        
+        # I2C 장치 스캔
+        devices = i2c.scan()
+        print(f"발견된 I2C 장치: {[hex(device) for device in devices]}")
+        
+        if 0x68 not in devices:
+            print("오류: MPU6050이 주소 0x68에서 발견되지 않았습니다.")
+            print("연결을 확인하세요: SDA=4, SCL=5")
+            return
+        
+        # MPU6050 라이브러리 초기화
+        print("MPU6050 초기화 중...")
+        mpu = MPU6050Wrapper(i2c)
+        
+        # 센서 테스트
+        test_data = mpu.get_all_data()
+        print(f"센서 테스트 데이터: {test_data}")
+        
+        # 웹 서버 초기화
+        server = WebServer(mpu)
+        
+        # SD 카드 초기화
+        if not server.init_sd_card():
+            print("SD 카드 초기화 실패. 폴백 HTML을 사용합니다.")
+        
+        # WiFi 연결
+        ip = server.connect_wifi(WIFI_SSID, WIFI_PASSWORD)
+        
+        print(f"\n=== 서버 시작됨 ===")
+        print(f"웹 브라우저에서 http://{ip} 접속하세요")
+        print(f"REST API: http://{ip}/data")
+        print("Ctrl+C로 종료")
+        
+        # 서버 시작
+        server.start()
+        
+    except KeyboardInterrupt:
+        print("\n서버를 종료합니다...")
+    except Exception as e:
+        print(f"오류 발생: {e}")
+        import sys
+        sys.print_exception(e)
+
+if __name__ == "__main__":
+    main()
